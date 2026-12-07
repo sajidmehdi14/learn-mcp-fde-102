@@ -129,6 +129,6 @@ TypeScript doesn't know about Cloudflare. Wrangler does:
 
 ## Reflection
 
-- **What I learned:** _(in my own words)_
-- **What was hard, and how I got past it:** _(in my own words)_
-- **What I will learn next on my own:** _(in my own words)_
+- **What I learned:** I have learnt MCP  hello world App
+- **What was hard, and how I got past it:** To Test MCP and cloudflare deployment was hard
+- **What I will learn next on my own:** I can develop MCP and deploy on cloudflare now easily
