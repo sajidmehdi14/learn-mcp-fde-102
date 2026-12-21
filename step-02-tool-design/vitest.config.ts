@@ -1,7 +1,7 @@
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 
-// Runs the tests inside the real Workers runtime, using the same wrangler.jsonc as deploys.
+// Runs the tests inside the real Workers runtime, reading the same cloudflare.config.ts as deploys.
 export default defineConfig({
-  plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.jsonc" } })],
+  plugins: [cloudflareTest({ config: true })],
 });

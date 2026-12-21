@@ -1,6 +1,15 @@
 import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 
+// The generated types (cf workers types) mark the default export as optional,
+// so check once that it exists rather than assume it in every test.
+function defaultExport() {
+  const handler = exports.default;
+  if (!handler) throw new Error("src/index.ts has no default export");
+  return handler;
+}
+const worker = defaultExport();
+
 // Every request carries the protocol version and client details itself (2026-07-28 spec),
 // because there is no handshake and no session.
 const meta = {
@@ -16,7 +25,7 @@ type ToolResult = {
 };
 
 async function callTool(id: number, tool: string, args: Record<string, unknown>): Promise<ToolResult> {
-  const response = await exports.default.fetch("http://localhost/mcp", {
+  const response = await worker.fetch("http://localhost/mcp", {
     method: "POST",
     headers: {
       // A real HTTP request always has a Host header, and the handler refuses requests
@@ -56,7 +65,7 @@ describe("stateless /mcp", () => {
   });
 
   it("returns 404 for any path other than /mcp", async () => {
-    const response = await exports.default.fetch("http://localhost/");
+    const response = await worker.fetch("http://localhost/");
     expect(response.status).toBe(404);
   });
 });
