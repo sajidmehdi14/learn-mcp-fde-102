@@ -101,6 +101,6 @@ Screenshots: `claude.png` and `chatgpt.png` in this folder.
 
 ## Reflection
 
-- **What I learned:** _(i learnt MCP and added funtionalities)_
-- **What was hard, and how I got past it:** _(Configure in claude.ai connector)_
-- **What I will learn next on my own:** _(in your own words)_
+- **What I learned:** _(i learnt MCP and added funtionalities)
+- **What was hard, and how I got past it:** _(Configure in claude.ai connector)
+- **What I will learn next on my own:** _(MCP Advanced dev)
