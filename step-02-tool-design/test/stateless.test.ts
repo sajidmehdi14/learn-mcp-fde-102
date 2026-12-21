@@ -52,16 +52,14 @@ async function callTool(id: number, tool: string, args: Record<string, unknown>)
   return body.result;
 }
 
-// Pulls the JSON block out of a text result, so tests can read IDs and fields.
+// Reads a result's structuredContent, the typed data checked against the tool's outputSchema.
 function json<T>(result: ToolResult): T {
-  const text = result.content[0]?.text ?? "";
-  return JSON.parse(text.slice(text.indexOf("{"))) as T;
+  if (!result.structuredContent) throw new Error(`No structuredContent in: ${result.content[0]?.text}`);
+  return result.structuredContent as T;
 }
 
 function createdId(result: ToolResult): string {
-  const match = result.content[0]?.text.match(/ID ([0-9a-f-]{36})/);
-  if (!match?.[1]) throw new Error(`No ID in: ${result.content[0]?.text}`);
-  return match[1];
+  return json<{ id: string }>(result).id;
 }
 
 describe("stateless /mcp", () => {
@@ -88,6 +86,29 @@ describe("stateless /mcp", () => {
 });
 
 describe("notes", () => {
+  it("lists every tool with an output schema and the right annotations", async () => {
+    const response = await worker.fetch("http://localhost/mcp", {
+      method: "POST",
+      headers: {
+        Host: "localhost",
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/list",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: { _meta: meta } }),
+    });
+    type Tool = { name: string; outputSchema?: object; annotations?: Record<string, boolean> };
+    const { result } = (await response.json()) as { result: { tools: Tool[] } };
+    const byName = Object.fromEntries(result.tools.map((t) => [t.name, t]));
+
+    for (const tool of result.tools) expect(tool.outputSchema).toBeDefined();
+    expect(byName.list_notes?.annotations?.readOnlyHint).toBe(true);
+    expect(byName.get_note?.annotations?.readOnlyHint).toBe(true);
+    expect(byName.create_note?.annotations?.readOnlyHint).toBe(false);
+    expect(byName.delete_note?.annotations?.destructiveHint).toBe(true);
+  });
+
   it("creates, lists, reads and deletes a note, and it stays gone", async () => {
     const created = await callTool(1, "create_note", { title: "  Call Karachi Foods  ", body: "About the late order." });
     const id = createdId(created);
@@ -101,6 +122,7 @@ describe("notes", () => {
 
     const deleted = await callTool(4, "delete_note", { id });
     expect(deleted.isError).toBeFalsy();
+    expect(json(deleted)).toEqual({ id, deleted: true });
 
     const again = await callTool(5, "get_note", { id });
     expect(again.isError).toBe(true);
