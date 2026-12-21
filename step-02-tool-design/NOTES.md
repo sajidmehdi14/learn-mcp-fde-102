@@ -1,5 +1,6 @@
 # Step 02 notes
 
+
 **Live MCP URL:** https://learn-mcp-step-02.sajidmehdi14.workers.dev/mcp
 
 A notes server for Stockroom with four tools (`list_notes`, `get_note`, `create_note`, `delete_note`), stored in Workers KV and designed so the model picks the right tool from its name, description and schema alone. Step 01 (`learn-mcp-step-01`) is still live and unchanged.
