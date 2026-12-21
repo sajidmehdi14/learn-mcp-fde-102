@@ -1,0 +1,12 @@
+# Copy to .dev.vars for local development (npm run dev). Never commit .dev.vars.
+# Generate a secret with: openssl rand -base64 32
+# BETTER_AUTH_URL is set in cloudflare.config.ts (localhost in dev and tests).
+BETTER_AUTH_SECRET=replace-with-a-random-32-byte-secret
+
+# Neon: the *pooled* connection string of your dev branch (Neon console, Connect, Connection pooling on).
+DATABASE_URL=replace-with-your-dev-branch-pooled-connection-string
+
+# Two more git-ignored files, same format, one line each:
+#   .env.test     TEST_DATABASE_URL=<pooled connection string of your test branch>   (npm test wipes this branch)
+#   .env.step-05  DATABASE_URL=<pooled connection string of your step-05 branch>     (npm run db:migrate:step05)
+# The deployed Worker gets the step-05 string with: npx cf workers secrets update DATABASE_URL
