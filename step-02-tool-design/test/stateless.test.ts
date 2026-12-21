@@ -1,5 +1,5 @@
-import { exports } from "cloudflare:workers";
-import { describe, expect, it } from "vitest";
+import { env, exports } from "cloudflare:workers";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 // The generated types (cf workers types) mark the default export as optional,
 // so check once that it exists rather than assume it in every test.
@@ -145,5 +145,32 @@ describe("notes", () => {
   it("rejects an empty title before anything is saved", async () => {
     const result = await callTool(1, "create_note", { title: "   ", body: "x" });
     expect(result.isError).toBe(true);
+  });
+});
+
+describe("errors the model can act on", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("names the bad field when the input is invalid", async () => {
+    const result = await callTool(1, "create_note", { title: "a".repeat(101), body: "x" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("title");
+  });
+
+  it("says 'no more notes', not 'no notes', on an empty page after a cursor", async () => {
+    const result = await callTool(1, "list_notes", { cursor: "not-a-real-cursor" });
+    expect(result.content[0]?.text).not.toContain("There are no notes yet");
+  });
+
+  it("turns a KV failure into a recoverable error without internal details", async () => {
+    vi.spyOn(env.NOTES, "put").mockRejectedValue(new Error("KV PUT failed: 429 Too Many Requests"));
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const result = await callTool(1, "create_note", { title: "t", body: "b" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("Try again in a moment");
+    expect(result.content[0]?.text).not.toContain("429");
+    // The full error still reaches the Worker's logs.
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("429"));
   });
 });

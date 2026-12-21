@@ -77,6 +77,27 @@ const GetNoteOutput = NoteSchema;
 const CreateNoteOutput = NoteSummarySchema;
 const DeleteNoteOutput = z.object({ id: z.string(), deleted: z.literal(true) });
 
+// A recoverable error: isError tells the model the call failed, and the text tells it
+// what to do next, so a failure becomes a next step instead of a dead end.
+function toolError(text: string) {
+  return { isError: true as const, content: [{ type: "text" as const, text }] };
+}
+
+const NOT_FOUND_HINT =
+  "Call list_notes to see the notes that exist. A note saved in the last minute may not be visible everywhere yet, so if it was just created, try again shortly.";
+
+// Runs one tool's work and turns an unexpected failure (KV unreachable, rate-limited, or a
+// stored value that can't be read) into a recoverable error. The full error goes to the
+// Worker's logs for us; the model gets a short message without internal details.
+async function guarded<T>(action: string, work: () => Promise<T>) {
+  try {
+    return await work();
+  } catch (error) {
+    console.error(JSON.stringify({ event: "notes_store_error", action, error: String(error) }));
+    return toolError(`Couldn't ${action} because the notes store failed. Nothing was changed by this call. Try again in a moment.`);
+  }
+}
+
 // Registers every tool on a fresh server. Called once per request by the factory in index.ts.
 export function registerTools(server: McpServer): void {
   server.registerTool(
@@ -92,18 +113,29 @@ export function registerTools(server: McpServer): void {
       // Only reads, so a client may run it without asking. Same call, same answer.
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
-    async ({ limit, cursor }) => {
-      const page = await env.NOTES.list<NoteSummary>({ prefix: KEY_PREFIX, limit, cursor });
-      const notes = page.keys.flatMap((key) => (key.metadata ? [key.metadata] : []));
-      const nextCursor = page.list_complete ? null : page.cursor;
-      const output = { notes, nextCursor };
-      const lines = notes.map((n) => `- ${n.title} (ID ${n.id}, created ${n.createdAt})`);
-      const text =
-        notes.length === 0
-          ? "There are no notes yet."
-          : [`${notes.length} note(s):`, ...lines, ...(nextCursor ? ["There are more: pass nextCursor to see them."] : [])].join("\n");
-      return { content: [{ type: "text", text }], structuredContent: output };
-    },
+    async ({ limit, cursor }) =>
+      guarded("list the notes", async () => {
+        let page: KVNamespaceListResult<NoteSummary, string>;
+        try {
+          page = await env.NOTES.list<NoteSummary>({ prefix: KEY_PREFIX, limit, cursor });
+        } catch (error) {
+          // KV can reject a cursor it didn't issue. Only blame the cursor if one was sent.
+          if (cursor) return toolError("That cursor isn't valid. Call list_notes again without a cursor to start from the first page.");
+          throw error;
+        }
+        const notes = page.keys.flatMap((key) => (key.metadata ? [key.metadata] : []));
+        const nextCursor = page.list_complete ? null : page.cursor;
+        const output = { notes, nextCursor };
+        const lines = notes.map((n) => `- ${n.title} (ID ${n.id}, created ${n.createdAt})`);
+        // An empty page after a cursor means "no more", not "no notes at all".
+        const text =
+          notes.length === 0
+            ? cursor
+              ? "No more notes: you have reached the end of the list. Call list_notes without a cursor to start again."
+              : "There are no notes yet."
+            : [`${notes.length} note(s):`, ...lines, ...(nextCursor ? ["There are more: pass nextCursor to see them."] : [])].join("\n");
+        return { content: [{ type: "text", text }], structuredContent: output };
+      }),
   );
 
   server.registerTool(
@@ -118,19 +150,15 @@ export function registerTools(server: McpServer): void {
       outputSchema: GetNoteOutput,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
-    async ({ id }) => {
-      const note = await env.NOTES.get<Note>(KEY_PREFIX + id, "json");
-      if (!note) {
+    async ({ id }) =>
+      guarded("read the note", async () => {
+        const note = await env.NOTES.get<Note>(KEY_PREFIX + id, "json");
+        if (!note) return toolError(`No note has the ID ${id}. ${NOT_FOUND_HINT}`);
         return {
-          isError: true,
-          content: [{ type: "text", text: `No note has the ID ${id}. Call list_notes to see the notes that exist.` }],
+          content: [{ type: "text", text: `${note.title} (created ${note.createdAt})\n\n${note.body}` }],
+          structuredContent: note,
         };
-      }
-      return {
-        content: [{ type: "text", text: `${note.title} (created ${note.createdAt})\n\n${note.body}` }],
-        structuredContent: note,
-      };
-    },
+      }),
   );
 
   server.registerTool(
@@ -147,15 +175,16 @@ export function registerTools(server: McpServer): void {
       // Not idempotent: calling it twice saves two notes.
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
-    async ({ title, body }) => {
-      const note: Note = { id: crypto.randomUUID(), title, body, createdAt: new Date().toISOString() };
-      const metadata: NoteSummary = { id: note.id, title: note.title, createdAt: note.createdAt };
-      await env.NOTES.put(KEY_PREFIX + note.id, JSON.stringify(note), { metadata });
-      return {
-        content: [{ type: "text", text: `Created note "${note.title}" with ID ${note.id}.` }],
-        structuredContent: metadata,
-      };
-    },
+    async ({ title, body }) =>
+      guarded("save the note", async () => {
+        const note: Note = { id: crypto.randomUUID(), title, body, createdAt: new Date().toISOString() };
+        const metadata: NoteSummary = { id: note.id, title: note.title, createdAt: note.createdAt };
+        await env.NOTES.put(KEY_PREFIX + note.id, JSON.stringify(note), { metadata });
+        return {
+          content: [{ type: "text", text: `Created note "${note.title}" with ID ${note.id}.` }],
+          structuredContent: metadata,
+        };
+      }),
   );
 
   server.registerTool(
@@ -172,21 +201,19 @@ export function registerTools(server: McpServer): void {
       // Idempotent: deleting the same note again changes nothing more.
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     },
-    async ({ id }) => {
-      const key = KEY_PREFIX + id;
-      // KV's delete succeeds even for a missing key, so check first to tell the model
-      // whether anything was actually deleted.
-      if ((await env.NOTES.get(key)) === null) {
+    async ({ id }) =>
+      guarded("delete the note", async () => {
+        const key = KEY_PREFIX + id;
+        // KV's delete succeeds even for a missing key, so check first to tell the model
+        // whether anything was actually deleted.
+        if ((await env.NOTES.get(key)) === null) {
+          return toolError(`No note has the ID ${id}, so nothing was deleted. ${NOT_FOUND_HINT}`);
+        }
+        await env.NOTES.delete(key);
         return {
-          isError: true,
-          content: [{ type: "text", text: `No note has the ID ${id}, so nothing was deleted. Call list_notes to see the notes that exist.` }],
+          content: [{ type: "text", text: `Deleted note ${id}.` }],
+          structuredContent: { id, deleted: true as const },
         };
-      }
-      await env.NOTES.delete(key);
-      return {
-        content: [{ type: "text", text: `Deleted note ${id}.` }],
-        structuredContent: { id, deleted: true as const },
-      };
-    },
+      }),
   );
 }
