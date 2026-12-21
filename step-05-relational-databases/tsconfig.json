@@ -22,6 +22,7 @@
     "src",
     "test",
     "scripts",
+    "db",
     ".cloudflare/types",
     "vitest.config.ts",
     "vite.config.ts",
