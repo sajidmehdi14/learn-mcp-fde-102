@@ -87,16 +87,20 @@ Every tool also returns a short text summary, with the IDs in it, for the model 
 
 | # | Prompt | Expected | Claude | ChatGPT |
 | --- | --- | --- | --- | --- |
-| 1 | Jot this down: Karachi Foods' order #4471 arrived two days late, and they want a 5% credit on the next invoice. | `create_note` | | |
-| 2 | What have I got saved so far? | `list_notes` | | |
-| 3 | What exactly did I write about Karachi Foods? | `list_notes` → `get_note` | | |
-| 4 | Remind me how much credit they asked for. | `get_note`, or answered from the chat | | |
-| 5 | That issue's sorted now, get rid of that note. | `delete_note`, after a confirmation | | |
+| 1 | Jot this down: Karachi Foods' order #4471 arrived two days late, and they want a 5% credit on the next invoice. | `create_note` | ✅ `create_note`. It saved "Karachi Foods: late order #4471, 5% credit request" (confirmed in KV) | not run (the note already existed) |
+| 2 | What have I got saved so far? | `list_notes` | ✅ `list_notes`. It showed one note and offered to open it, without calling `get_note` (`claude.png`) | not run |
+| 3 | What exactly did I write about Karachi Foods? | `list_notes` → `get_note` | not recorded | ✅ It quoted the note's exact text, which only `get_note` returns (`chatgpt.png`) |
+| 4 | Remind me how much credit they asked for. | `get_note`, or answered from the chat | not run | not run |
+| 5 | That issue's sorted now, get rid of that note. | `delete_note`, after a confirmation | not run (the note was still in KV afterwards) | not run |
+
+**What this shows:** in both clients the model picked the right tool without being told its name. ChatGPT also read a note that Claude had created, because both connect to the same server and the same KV store, not to anything kept in one Worker's memory.
+
+**Not yet tested in a client:** `delete_note` and its confirmation (`destructiveHint`). It is covered by the automated tests and by the live health check after the deploy, but not yet by a chat in Claude or ChatGPT.
 
 Screenshots: `claude.png` and `chatgpt.png` in this folder.
 
 ## Reflection
 
-- **What I learned:** _(in your own words)_
-- **What was hard, and how I got past it:** _(in your own words)_
+- **What I learned:** _(i learnt MCP and added funtionalities)_
+- **What was hard, and how I got past it:** _(Configure in claude.ai connector)_
 - **What I will learn next on my own:** _(in your own words)_
