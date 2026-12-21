@@ -119,7 +119,8 @@ describe("notes", () => {
     const created = await callTool(1, "create_note", { title: "  Call Karachi Foods  ", body: "About the late order." });
     const id = createdId(created);
 
-    const listed = json<{ notes: { id: string; title: string }[] }>(await callTool(2, "list_notes", {}));
+    // limit 50: this file's user already has the 20 notes from the concurrency test above.
+    const listed = json<{ notes: { id: string; title: string }[] }>(await callTool(2, "list_notes", { limit: 50 }));
     // The title was trimmed by the schema before it was saved.
     expect(listed.notes).toContainEqual(expect.objectContaining({ id, title: "Call Karachi Foods" }));
 

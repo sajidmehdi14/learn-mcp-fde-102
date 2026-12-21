@@ -1,7 +1,8 @@
 import type { McpServer, ServerNotifier } from "@modelcontextprotocol/server";
 import type { Caller } from "./caller.js";
 import { z } from "zod";
-import { deleteNote, getNote, listNotes, noteUri, saveNote } from "./notes.js";
+import { listCompanyMembers, MEMBER_LIST_LIMIT } from "./members.js";
+import { deleteNote, getNote, listNotes, saveNote } from "./notes.js";
 
 // The tools: the model decides when to call them. The notes themselves are stored by
 // notes.ts, which the resources in resources.ts use too.
@@ -67,6 +68,18 @@ const ListNotesOutput = z.object({
 const GetNoteOutput = NoteSchema;
 const CreateNoteOutput = NoteSummarySchema;
 const DeleteNoteOutput = z.object({ id: z.string(), deleted: z.literal(true) });
+const ListCompanyMembersInput = z.object({});
+const ListCompanyMembersOutput = z.object({
+  members: z.array(
+    z.object({
+      name: z.string(),
+      email: z.string(),
+      role: z.string().describe("admin or member."),
+      joinedAt: z.string().describe("When they joined the company, in ISO 8601 (UTC)."),
+    }),
+  ),
+  truncated: z.boolean().describe(`true if the company has more than ${MEMBER_LIST_LIMIT} members and only the first ${MEMBER_LIST_LIMIT} are shown.`),
+});
 
 // A recoverable error: isError tells the model the call failed, and the text tells it
 // what to do next, so a failure becomes a next step instead of a dead end.
@@ -111,7 +124,7 @@ export function registerTools(server: McpServer, notify: ServerNotifier, caller:
       guarded("list the notes", async () => {
         let page: Awaited<ReturnType<typeof listNotes>>;
         try {
-          page = await listNotes({ limit, cursor });
+          page = await listNotes(caller, { limit, cursor });
         } catch (error) {
           // KV can reject a cursor it didn't issue. Only blame the cursor if one was sent.
           if (cursor) return toolError("That cursor isn't valid. Call list_notes again without a cursor to start from the first page.");
@@ -145,7 +158,7 @@ export function registerTools(server: McpServer, notify: ServerNotifier, caller:
     },
     async ({ id }) =>
       guarded("read the note", async () => {
-        const note = await getNote(id);
+        const note = await getNote(caller, id);
         if (!note) return toolError(`No note has the ID ${id}. ${NOT_FOUND_HINT}`);
         return {
           content: [{ type: "text", text: `${note.title} (created ${note.createdAt})\n\n${note.body}` }],
@@ -170,7 +183,7 @@ export function registerTools(server: McpServer, notify: ServerNotifier, caller:
     },
     async ({ title, body }) =>
       guarded("save the note", async () => {
-        const note = await saveNote(title, body);
+        const note = await saveNote(caller, title, body);
         // The list of note:// resources just changed, so tell any listening client.
         notify.resourcesChanged();
         return {
@@ -196,16 +209,52 @@ export function registerTools(server: McpServer, notify: ServerNotifier, caller:
     },
     async ({ id }) =>
       guarded("delete the note", async () => {
-        if (!(await deleteNote(id))) {
+        if (!(await deleteNote(caller, id))) {
           return toolError(`No note has the ID ${id}, so nothing was deleted. ${NOT_FOUND_HINT}`);
         }
-        // The list changed, and so did this one resource (it's gone), so tell both kinds of listener.
+        // The list of note:// resources changed, so tell listening clients to re-list.
+        // There is deliberately no resourceUpdated(note://<id>) here any more: the notifier
+        // sends every event to every listener on this Worker, whoever they are, so a per-note
+        // event would show other users this note's ID. A per-user event channel comes later
+        // (Durable Objects, step 11).
         notify.resourcesChanged();
-        notify.resourceUpdated(noteUri(id));
         return {
           content: [{ type: "text", text: `Deleted note ${id}.` }],
           structuredContent: { id, deleted: true as const },
         };
       }),
+  );
+
+  server.registerTool(
+    "list_company_members",
+    {
+      title: "List company members",
+      description:
+        "Lists the people in the user's current company, with each person's name, email, role (admin or member) and join date. " +
+        "Admins only: for anyone else it returns an error saying so. " +
+        "Use it when an admin asks who is in their company or team, or what role someone has. It doesn't show anyone's notes.",
+      inputSchema: ListCompanyMembersInput,
+      outputSchema: ListCompanyMembersOutput,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async () => {
+      // The role was read from the database for this request (src/caller.ts), so a user
+      // demoted a moment ago is already refused here.
+      if (caller.role !== "admin") {
+        return toolError(
+          "Forbidden (403): only a company admin can list the company's members, and you are a member. " +
+            "Don't retry; tell the user to ask one of their company's admins.",
+        );
+      }
+      try {
+        const output = await listCompanyMembers(caller.orgId);
+        const lines = output.members.map((m) => `- ${m.name} <${m.email}>, ${m.role}, joined ${m.joinedAt}`);
+        const text = [`${output.members.length} member(s) in this company:`, ...lines, ...(output.truncated ? [`Only the first ${MEMBER_LIST_LIMIT} are shown.`] : [])].join("\n");
+        return { content: [{ type: "text", text }], structuredContent: output };
+      } catch (error) {
+        console.error(JSON.stringify({ event: "members_lookup_error", error: String(error) }));
+        return toolError("Couldn't read the company's members because the sign-in database failed. Try again in a moment.");
+      }
+    },
   );
 }

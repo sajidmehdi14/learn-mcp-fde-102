@@ -21,7 +21,7 @@ export function registerResources(server: McpServer, caller: Caller): void {
     new ResourceTemplate(NOTE_URI_TEMPLATE, {
       // resources/list: every note, as an address the app can show and attach.
       list: async () => {
-        const { notes } = await listNotes({ limit: LIST_LIMIT });
+        const { notes } = await listNotes(caller, { limit: LIST_LIMIT });
         return {
           resources: notes.map((note) => ({
             uri: noteUri(note.id),
@@ -43,7 +43,7 @@ export function registerResources(server: McpServer, caller: Caller): void {
     // resources/read: the note's content for one note://{id} address.
     async (uri, { id }) => {
       const parsed = NoteId.safeParse(id);
-      const note = parsed.success ? await getNote(parsed.data) : null;
+      const note = parsed.success ? await getNote(caller, parsed.data) : null;
       // The spec requires an error (-32602) for a missing resource, never empty contents,
       // because empty contents would look like a note that exists but has no text.
       if (!note) throw new ResourceNotFoundError(uri.href, `No note at ${uri.href}. List the note resources to see which exist.`);
