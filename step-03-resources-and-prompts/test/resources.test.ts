@@ -99,6 +99,38 @@ describe("list-changed notifications", () => {
   });
 });
 
+describe("the summarize_notes prompt", () => {
+  type PromptReply = { messages: { role: string; content: { type: string; text: string } }[] };
+
+  it("is listed with one optional tag argument", async () => {
+    const prompts = (await rpc(1, "prompts/list")).result?.prompts as { name: string; arguments?: { name: string; required?: boolean }[] }[];
+    const prompt = prompts.find((p) => p.name === "summarize_notes");
+    expect(prompt?.arguments).toEqual([expect.objectContaining({ name: "tag" })]);
+    expect(prompt?.arguments?.[0]?.required).not.toBe(true);
+  });
+
+  it("asks for every note, through the tools and resources, when no tag is given", async () => {
+    const result = (await rpc(2, "prompts/get", { name: "summarize_notes" }, "summarize_notes")).result as PromptReply;
+    const text = result.messages[0]?.content.text ?? "";
+    expect(result.messages[0]?.role).toBe("user");
+    expect(text).toContain("list_notes");
+    expect(text).toContain("get_note");
+    expect(text).toContain("note://{id}");
+    expect(text).toContain("Include every note.");
+  });
+
+  it("focuses on the tag when one is given", async () => {
+    const reply = await rpc(3, "prompts/get", { name: "summarize_notes", arguments: { tag: "  Karachi Foods " } }, "summarize_notes");
+    const text = (reply.result as PromptReply).messages[0]?.content.text ?? "";
+    expect(text).toContain('mentions "Karachi Foods"');
+  });
+
+  it("rejects a tag longer than 50 characters", async () => {
+    const reply = await rpc(4, "prompts/get", { name: "summarize_notes", arguments: { tag: "x".repeat(51) } }, "summarize_notes");
+    expect(reply.error?.code).toBe(-32602);
+  });
+});
+
 // Reads JSON-RPC messages from a server-sent events stream, one `data:` line at a time.
 function sseMessages(response: Response) {
   const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();

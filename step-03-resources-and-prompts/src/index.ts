@@ -1,5 +1,6 @@
 import { createMcpHandler } from "agents/mcp/server";
 import { McpServer } from "@modelcontextprotocol/server";
+import { registerPrompts } from "./prompts.js";
 import { registerResources } from "./resources.js";
 import { registerTools } from "./tools.js";
 
@@ -14,6 +15,7 @@ const mcpHandler = createMcpHandler(() => {
   // runs per request, after mcpHandler exists, so referring to it here is safe.)
   registerTools(server, mcpHandler.notify);
   registerResources(server);
+  registerPrompts(server);
   return server;
 });
 
