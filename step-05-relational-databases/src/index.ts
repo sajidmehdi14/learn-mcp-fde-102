@@ -5,24 +5,19 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { auth } from "./auth.js";
 import { callerFrom, resolveCaller, toAuthInfo } from "./caller.js";
 import { handlePage } from "./pages.js";
-import { registerPrompts } from "./prompts.js";
-import { registerResources } from "./resources.js";
 import { registerTools } from "./tools.js";
 
 // The handler holds no request data, so it is safe to build once when the Worker starts.
 // The factory runs on every request and builds a fresh McpServer, so nothing from one
 // request (or one user) can leak into another. Anything that must last between calls
-// belongs in a store such as KV or Neon, never in module scope.
+// belongs in a store such as Neon or D1, never in module scope.
 const mcpHandler = createMcpHandler((context) => {
   // The verified caller (user, company, current role), put on the request by the guard below.
   const caller = callerFrom(context);
   const server = new McpServer({ name: "learn-mcp-step-05", version: "0.1.0" });
-  // The tools get the handler's notifier, so create_note and delete_note can announce changes
-  // to clients holding a subscriptions/listen stream open on this handler. (The factory only
-  // runs per request, after mcpHandler exists, so referring to it here is safe.)
-  registerTools(server, mcpHandler.notify, caller);
-  registerResources(server, caller);
-  registerPrompts(server);
+  // Step 5 replaced the KV notes (and their note:// resources and summarize_notes prompt) with
+  // read-only tools over the sales database in Neon.
+  registerTools(server, caller);
   return server;
 });
 

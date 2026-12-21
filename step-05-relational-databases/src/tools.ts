@@ -1,73 +1,80 @@
-import type { McpServer, ServerNotifier } from "@modelcontextprotocol/server";
-import type { Caller } from "./caller.js";
+import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import type { Caller } from "./caller.js";
 import { listCompanyMembers, MEMBER_LIST_LIMIT } from "./members.js";
-import { deleteNote, getNote, listNotes, saveNote } from "./notes.js";
+import {
+  answerQuestion,
+  COMPARISON_NAMES,
+  COMPARISONS,
+  compareDesigns,
+  describeSchema,
+  QUESTION_NAMES,
+  QUESTIONS,
+  type Row,
+} from "./sales.js";
 
-// The tools: the model decides when to call them. The notes themselves are stored by
-// notes.ts, which the resources in resources.ts use too.
+// The tools the model can call. All of them only read, and all of them work inside the caller's
+// company, which comes from the verified token (src/caller.ts). None takes a company, a table
+// name or SQL as input: the model picks from fixed questions, and the code runs fixed SQL.
 
-// One Zod schema per input: it gives the TypeScript type, the runtime check and the
-// JSON Schema the model reads.
-const NoteId = z
-  .uuid()
-  .describe("The note's ID, as returned by create_note or list_notes, for example \"3f2b8c1e-…\".");
+// ------------------------------------------------------------------------------ schemas
 
-const ListNotesInput = z.object({
+// Values a cell can hold in a result row: text, a number (money is a number of PKR) or empty.
+const RowSchema = z.record(z.string(), z.union([z.string(), z.number(), z.null()]));
+
+const DescribeSchemaInput = z.object({});
+const DescribeSchemaOutput = z.object({
+  tables: z.array(
+    z.object({
+      table: z.string(),
+      about: z.string().describe("What the table holds, in one sentence."),
+      rowsInYourCompany: z.number().int(),
+      columns: z.array(z.object({ name: z.string(), type: z.string(), nullable: z.boolean() })),
+      primaryKey: z.array(z.string()).describe("The columns that identify one row. Every key starts with org_id, the company."),
+      foreignKeys: z.array(z.object({ columns: z.array(z.string()), references: z.object({ table: z.string(), columns: z.array(z.string()) }) })),
+      unique: z.array(z.array(z.string())).describe("Column sets that can't repeat within a company."),
+    }),
+  ),
+});
+
+const questionList = QUESTION_NAMES.map((name) => `${name} (${QUESTIONS[name].about})`).join("; ");
+const AnswerInput = z.object({
+  question: z.enum(QUESTION_NAMES).describe(`Which question to answer: ${questionList}.`),
+  year: z
+    .number()
+    .int()
+    .min(2000)
+    .max(2100)
+    .optional()
+    .describe("The calendar year to look at, for example 2026. Leave it out to use the latest year the company has orders in. Ignored by lapsed_customers."),
   limit: z
     .number()
     .int()
     .min(1)
     .max(50)
-    .default(20)
-    .describe("How many notes to return, from 1 to 50. Defaults to 20."),
-  cursor: z
-    .string()
-    .max(1024)
-    .optional()
-    .describe("Leave it out for the first page. To get the next page, pass the nextCursor from the previous list_notes result."),
+    .default(10)
+    .describe("How many rows to return for top_products, best_customers and lapsed_customers, from 1 to 50. Defaults to 10. Ignored by the others."),
 });
-
-const GetNoteInput = z.object({ id: NoteId });
-
-const CreateNoteInput = z.object({
-  title: z
-    .string()
-    .trim()
-    .min(1)
-    .max(100)
-    .describe("A short title for the note, up to 100 characters, for example \"Call Karachi Foods about the late order\"."),
-  body: z
-    .string()
-    .trim()
-    .min(1)
-    .max(5000)
-    .describe("The text of the note, up to 5,000 characters."),
-});
-
-const DeleteNoteInput = z.object({ id: NoteId });
-
-// Output schemas. The client receives the same data twice: as structuredContent, checked
-// against these schemas, for programs and widgets, and as a short text summary for the
-// model and for clients that don't read structuredContent yet.
-const NoteSchema = z.object({
-  id: z.string().describe("The note's ID. Pass it to get_note or delete_note."),
+const AnswerOutput = z.object({
+  question: z.enum(QUESTION_NAMES),
   title: z.string(),
-  body: z.string(),
-  createdAt: z.string().describe("When the note was created, in ISO 8601 (UTC)."),
+  year: z.number().int().nullable().describe("The year the answer covers, or null for questions that don't use a year."),
+  currency: z.literal("PKR"),
+  rows: z.array(RowSchema),
 });
-const NoteSummarySchema = NoteSchema.omit({ body: true });
 
-const ListNotesOutput = z.object({
-  notes: z.array(NoteSummarySchema),
-  nextCursor: z
-    .string()
-    .nullable()
-    .describe("Pass this as cursor to get the next page. null means there are no more notes."),
+const CompareInput = z.object({
+  comparison: z
+    .enum(COMPARISON_NAMES)
+    .describe(`What to compare: ${COMPARISON_NAMES.map((n) => `${n} (${COMPARISONS[n]})`).join("; ")}.`),
 });
-const GetNoteOutput = NoteSchema;
-const CreateNoteOutput = NoteSummarySchema;
-const DeleteNoteOutput = z.object({ id: z.string(), deleted: z.literal(true) });
+const CompareOutput = z.object({
+  comparison: z.enum(COMPARISON_NAMES),
+  flat: z.array(RowSchema).describe("The answer from the original spreadsheet (staging.flat_sales)."),
+  normalized: z.array(RowSchema).describe("The answer from the normalized tables."),
+  differences: z.array(z.string()).describe("Each difference, and the anomaly that caused it."),
+});
+
 const ListCompanyMembersInput = z.object({});
 const ListCompanyMembersOutput = z.object({
   members: z.array(
@@ -81,147 +88,111 @@ const ListCompanyMembersOutput = z.object({
   truncated: z.boolean().describe(`true if the company has more than ${MEMBER_LIST_LIMIT} members and only the first ${MEMBER_LIST_LIMIT} are shown.`),
 });
 
+const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
+
+// ------------------------------------------------------------------------------ helpers
+
 // A recoverable error: isError tells the model the call failed, and the text tells it
 // what to do next, so a failure becomes a next step instead of a dead end.
 function toolError(text: string) {
   return { isError: true as const, content: [{ type: "text" as const, text }] };
 }
 
-const NOT_FOUND_HINT =
-  "Call list_notes to see the notes that exist. A note saved in the last minute may not be visible everywhere yet, so if it was just created, try again shortly.";
-
-// Runs one tool's work and turns an unexpected failure (KV unreachable, rate-limited, or a
-// stored value that can't be read) into a recoverable error. The full error goes to the
-// Worker's logs for us; the model gets a short message without internal details.
+// Turns a database failure into a recoverable error. The details go to the Worker's logs; the
+// model gets a short message without internal details (no SQL, no hostnames).
 async function guarded<T>(action: string, work: () => Promise<T>) {
   try {
     return await work();
   } catch (error) {
-    console.error(JSON.stringify({ event: "notes_store_error", action, error: String(error) }));
-    return toolError(`Couldn't ${action} because the notes store failed. Nothing was changed by this call. Try again in a moment.`);
+    console.error(JSON.stringify({ event: "sales_db_error", action, error: String(error) }));
+    return toolError(`Couldn't ${action} because the sales database didn't answer. Nothing was changed. Try again in a moment.`);
   }
 }
 
+// A few rows as plain text for the model and for clients that don't read structuredContent.
+function rowsAsText(rows: Row[], max = 20): string {
+  const lines = rows.slice(0, max).map((row) => "- " + Object.entries(row).map(([k, v]) => `${k}: ${v ?? "none"}`).join(", "));
+  if (rows.length > max) lines.push(`…and ${rows.length - max} more rows in structuredContent.`);
+  return lines.join("\n");
+}
+
+const NO_DATA =
+  "Your company has no sales data yet. The data is loaded per company: ask the person who set up this server to seed it for your company.";
+
+// ------------------------------------------------------------------------------ tools
+
 // Registers every tool on a fresh server. Called once per request by the factory in index.ts.
-// `notify` publishes change events to clients holding a subscriptions/listen stream open.
-// `caller` is the verified user, company and current role (src/caller.ts). Prompt 6 scopes
-// every note to it.
-export function registerTools(server: McpServer, notify: ServerNotifier, caller: Caller): void {
+export function registerTools(server: McpServer, caller: Caller): void {
   server.registerTool(
-    "list_notes",
+    "describe_schema",
     {
-      title: "List notes",
+      title: "Describe the sales database",
       description:
-        "Lists the saved notes, showing each note's ID, title and creation time, but not its text. " +
-        "Use it when the user wants to see, browse or count their notes, or to find a note's ID by its title. " +
-        "To read one note's full text, use get_note instead.",
-      inputSchema: ListNotesInput,
-      outputSchema: ListNotesOutput,
-      // Only reads, so a client may run it without asking. Same call, same answer.
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+        "Describes the company's sales database: each table, what it holds, its columns, primary key, foreign keys and unique columns, " +
+        "and how many rows the user's company has in it. Use it when the user asks how the data is organized, what a table or column means, " +
+        "how tables relate, or why the design is normalized. It returns no sales figures; use answer_business_question for those.",
+      inputSchema: DescribeSchemaInput,
+      outputSchema: DescribeSchemaOutput,
+      annotations: READ_ONLY,
     },
-    async ({ limit, cursor }) =>
-      guarded("list the notes", async () => {
-        let page: Awaited<ReturnType<typeof listNotes>>;
-        try {
-          page = await listNotes(caller, { limit, cursor });
-        } catch (error) {
-          // KV can reject a cursor it didn't issue. Only blame the cursor if one was sent.
-          if (cursor) return toolError("That cursor isn't valid. Call list_notes again without a cursor to start from the first page.");
-          throw error;
+    async () =>
+      guarded("describe the database", async () => {
+        const tables = await describeSchema(caller.orgId);
+        const text = tables
+          .map((t) => `${t.table} (${t.rowsInYourCompany} rows): ${t.about} Key: (${t.primaryKey.join(", ")}).` +
+            (t.foreignKeys.length ? ` Links: ${t.foreignKeys.map((f) => `(${f.columns.join(", ")}) → ${f.references.table}`).join("; ")}.` : ""))
+          .join("\n");
+        return { content: [{ type: "text", text }], structuredContent: { tables } };
+      }),
+  );
+
+  server.registerTool(
+    "answer_business_question",
+    {
+      title: "Answer a business question",
+      description:
+        "Answers one of ten fixed questions about the user's company's sales, from the normalized database: " +
+        `${questionList}. ` +
+        "Use it for any question about revenue, orders, products, customers, categories, cities or prices. Pick the closest question; " +
+        "if the user's question needs two, call it twice. Amounts are in Pakistani rupees (PKR). It never accepts SQL.",
+      inputSchema: AnswerInput,
+      outputSchema: AnswerOutput,
+      annotations: READ_ONLY,
+    },
+    async ({ question, year, limit }) =>
+      guarded("answer the question", async () => {
+        const { rows, year: covered, hasData } = await answerQuestion(caller.orgId, question, { year, limit });
+        const title = QUESTIONS[question].title;
+        if (!hasData) return toolError(NO_DATA);
+        if (!rows.length) {
+          const empty = question === "lapsed_customers" ? "No lapsed customers: everyone ordered in the last 60 days of data." : `No orders in ${covered}. Try another year.`;
+          return { content: [{ type: "text", text: `${title}: ${empty}` }], structuredContent: { question, title, year: covered, currency: "PKR" as const, rows } };
         }
-        const { notes, nextCursor } = page;
-        const output = { notes, nextCursor };
-        const lines = notes.map((n) => `- ${n.title} (ID ${n.id}, created ${n.createdAt})`);
-        // An empty page after a cursor means "no more", not "no notes at all".
-        const text =
-          notes.length === 0
-            ? cursor
-              ? "No more notes: you have reached the end of the list. Call list_notes without a cursor to start again."
-              : "There are no notes yet."
-            : [`${notes.length} note(s):`, ...lines, ...(nextCursor ? ["There are more: pass nextCursor to see them."] : [])].join("\n");
-        return { content: [{ type: "text", text }], structuredContent: output };
+        const text = `${title}${covered ? ` (${covered})` : ""}, amounts in PKR:\n${rowsAsText(rows)}`;
+        return { content: [{ type: "text", text }], structuredContent: { question, title, year: covered, currency: "PKR" as const, rows } };
       }),
   );
 
   server.registerTool(
-    "get_note",
+    "compare_designs",
     {
-      title: "Read a note",
+      title: "Compare the spreadsheet with the normalized design",
       description:
-        "Returns one note in full: its title, text and creation time. " +
-        "Use it when the user wants to read or quote a specific note and you have its ID. " +
-        "If you only know the title, call list_notes first to find the ID.",
-      inputSchema: GetNoteInput,
-      outputSchema: GetNoteOutput,
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+        "Runs the same question against the original flat spreadsheet and against the normalized tables, and lists every difference with the anomaly behind it " +
+        "(a customer with two cities, a product in two categories, several products in one cell, totals that don't match). " +
+        "Use it when the user asks why the old spreadsheet gave different or contradictory answers, or why normalization matters.",
+      inputSchema: CompareInput,
+      outputSchema: CompareOutput,
+      annotations: READ_ONLY,
     },
-    async ({ id }) =>
-      guarded("read the note", async () => {
-        const note = await getNote(caller, id);
-        if (!note) return toolError(`No note has the ID ${id}. ${NOT_FOUND_HINT}`);
-        return {
-          content: [{ type: "text", text: `${note.title} (created ${note.createdAt})\n\n${note.body}` }],
-          structuredContent: note,
-        };
-      }),
-  );
-
-  server.registerTool(
-    "create_note",
-    {
-      title: "Create a note",
-      description:
-        "Saves a new note with a title and text, and returns the new note's ID. " +
-        "Use it when the user asks you to write down, save, record or remember something as a note. " +
-        "It always creates a new note; it does not change an existing one.",
-      inputSchema: CreateNoteInput,
-      outputSchema: CreateNoteOutput,
-      // It writes, but only adds: nothing existing is changed or lost.
-      // Not idempotent: calling it twice saves two notes.
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    },
-    async ({ title, body }) =>
-      guarded("save the note", async () => {
-        const note = await saveNote(caller, title, body);
-        // The list of note:// resources just changed, so tell any listening client.
-        notify.resourcesChanged();
-        return {
-          content: [{ type: "text", text: `Created note "${note.title}" with ID ${note.id}.` }],
-          structuredContent: note,
-        };
-      }),
-  );
-
-  server.registerTool(
-    "delete_note",
-    {
-      title: "Delete a note",
-      description:
-        "Permanently deletes one note by its ID. It cannot be undone. " +
-        "Use it only when the user clearly asks to delete or remove a specific note. " +
-        "If you only know the title, call list_notes first to find the ID.",
-      inputSchema: DeleteNoteInput,
-      outputSchema: DeleteNoteOutput,
-      // Destructive: a client should ask the user before running it.
-      // Idempotent: deleting the same note again changes nothing more.
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-    },
-    async ({ id }) =>
-      guarded("delete the note", async () => {
-        if (!(await deleteNote(caller, id))) {
-          return toolError(`No note has the ID ${id}, so nothing was deleted. ${NOT_FOUND_HINT}`);
-        }
-        // The list of note:// resources changed, so tell listening clients to re-list.
-        // There is deliberately no resourceUpdated(note://<id>) here any more: the notifier
-        // sends every event to every listener on this Worker, whoever they are, so a per-note
-        // event would show other users this note's ID. A per-user event channel comes later
-        // (Durable Objects, step 11).
-        notify.resourcesChanged();
-        return {
-          content: [{ type: "text", text: `Deleted note ${id}.` }],
-          structuredContent: { id, deleted: true as const },
-        };
+    async ({ comparison }) =>
+      guarded("compare the designs", async () => {
+        const result = await compareDesigns(caller.orgId, comparison);
+        if (!result.flat.length && !result.normalized.length) return toolError(NO_DATA);
+        const text = result.differences.length
+          ? `Comparing ${COMPARISONS[comparison]}: ${result.differences.length} difference(s).\n${result.differences.map((d) => `- ${d}`).join("\n")}`
+          : `Comparing ${COMPARISONS[comparison]}: the spreadsheet and the normalized tables agree.`;
+        return { content: [{ type: "text", text }], structuredContent: { comparison, ...result } };
       }),
   );
 
@@ -232,10 +203,10 @@ export function registerTools(server: McpServer, notify: ServerNotifier, caller:
       description:
         "Lists the people in the user's current company, with each person's name, email, role (admin or member) and join date. " +
         "Admins only: for anyone else it returns an error saying so. " +
-        "Use it when an admin asks who is in their company or team, or what role someone has. It doesn't show anyone's notes.",
+        "Use it when an admin asks who is in their company or team, or what role someone has.",
       inputSchema: ListCompanyMembersInput,
       outputSchema: ListCompanyMembersOutput,
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: READ_ONLY,
     },
     async () => {
       // The role was read from the database for this request (src/caller.ts), so a user

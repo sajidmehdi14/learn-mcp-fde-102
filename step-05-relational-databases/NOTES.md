@@ -111,6 +111,24 @@ Every foreign key also includes `org_id`.
 
 `npm run db:seed:<branch> -- --org <company ID>` copies the demo company into your company (`db/seed.ts`). It matches rows by their natural keys (category, product and customer names, emails, order numbers), never by ID, and running it twice adds nothing.
 
+## The tools (prompt 6)
+
+The KV notes tools, the `note://` resource and the `summarize_notes` prompt are gone, along with the `NOTES` binding. The server now has four tools, all read-only (`readOnlyHint: true`), all working inside the caller's company from the verified token:
+
+| Tool | What it does |
+| --- | --- |
+| `describe_schema` | The six tables (the five normalized ones and `staging.flat_sales`), each with a sentence on what it holds, its columns, primary key, foreign keys, unique columns and how many rows the user's company has. Read from Postgres' own catalog, for a fixed list of tables. |
+| `answer_business_question` | One of ten named questions, each a fixed, parameterized SQL query: `monthly_revenue`, `quarterly_revenue`, `top_products`, `best_customers`, `revenue_by_category`, `revenue_by_city`, `average_order_value`, `orders_by_weekday`, `lapsed_customers`, `price_changes`. Optional `year` (defaults to the company's latest year) and `limit` (1 to 50). |
+| `compare_designs` | Runs `customer_details`, `product_categories` or `revenue_by_category` against the spreadsheet and the normalized tables, and lists each difference with the anomaly behind it. |
+| `list_company_members` | Unchanged from step 4, admin only. |
+
+How the model is kept away from SQL:
+
+- **No SQL from the model.** The question is a Zod enum, so anything else (even `"DROP TABLE orders"`) is refused before the code runs. There is no table-name or company input either.
+- **The company is always `$1`**, taken from the verified token. An `org_id` slipped into the arguments is dropped by Zod and never reaches a query (a test checks this).
+- **Read-only twice over:** the annotations tell the client, and every query runs in `BEGIN READ ONLY`, so Postgres refuses a write even if a query had a bug.
+- **Errors are recoverable:** a database failure returns a short message to try again (the details go to the logs as `sales_db_error`); a company with no data is told to have its data seeded; a year without orders says so.
+
 ## Tests
 
-`npm test` wipes the Neon `test` branch, applies every migration from scratch, then runs 103 tests in the Workers runtime and 6 migration-runner tests in Node. The schema tests check the counts and revenue after normalization, the one-city and one-category fixes, the price copy, the delete anomaly gone, each constraint (`23514`, `23505`, `23503`, `23502`), the cross-company foreign key, and the seed.
+`npm test` wipes the Neon `test` branch, applies every migration from scratch, then runs 105 tests in the Workers runtime and 6 migration-runner tests in Node. The tool tests check exact answers (12 months adding up to PKR 4,778,160.80, 366 orders, the three products whose price changed), the enum and limit refusals, the schema description (company first in every key), the three comparisons, and 20 concurrent calls. The isolation tests check that an empty company sees nothing from another company in any tool, that a change in one company's data never shows in another's answers, that a smuggled company ID is ignored, and that members can read sales but not the member list. The schema tests check the counts and revenue after normalization, the one-city and one-category fixes, the price copy, the delete anomaly gone, each constraint (`23514`, `23505`, `23503`, `23502`), the cross-company foreign key, and the seed.

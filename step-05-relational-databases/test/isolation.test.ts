@@ -1,27 +1,15 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import { connect, mcpPost, signUp } from "./helpers.js";
+import { withDb } from "../src/db.js";
+import { callTool, connect, seededUser, signUp, type ToolResult } from "./helpers.js";
 
-// Each user sees and changes only their own notes, and only admins can list a company's
-// members. Every check goes through /mcp with a real access token, as a client would.
+// Each company sees only its own sales, and only admins can list a company's members.
+// Every check goes through /mcp with a real access token, as a client would.
 
-type ToolResult = { isError?: boolean; content: { type: string; text: string }[]; structuredContent?: Record<string, unknown> };
-
-async function callTool(token: string, tool: string, args: Record<string, unknown> = {}): Promise<ToolResult> {
-  const response = await mcpPost(token, 1, "tools/call", { name: tool, arguments: args }, tool);
-  expect(response.status).toBe(200);
-  return ((await response.json()) as { result: ToolResult }).result;
-}
-
-async function readResource(token: string, uri: string) {
-  return (await (await mcpPost(token, 1, "resources/read", { uri }, uri)).json()) as { error?: { code: number } };
-}
-
-async function createNote(token: string, title: string): Promise<string> {
-  const result = await callTool(token, "create_note", { title, body: `${title} body` });
-  expect(result.isError).toBeFalsy();
-  return result.structuredContent!.id as string;
-}
+type Rows = { rows: Record<string, string | number | null>[] };
+const rows = (result: ToolResult) => (result.structuredContent as Rows).rows;
+const revenue = async (token: string) =>
+  Number(rows(await callTool(token, "answer_business_question", { question: "average_order_value", year: 2026 }))[0]!.revenue);
 
 // Signs up a new user and moves them into `orgId` as a plain member (an admin inviting
 // them, done straight in the database for the test). Returns their access token.
@@ -34,42 +22,51 @@ async function memberOf(orgId: string): Promise<string> {
   return (await connect(user.email)).accessToken;
 }
 
-describe("notes are per user", () => {
-  it("a user in another company can't list, read, delete or open a note", async () => {
-    const alice = await connect();
-    const bob = await connect(); // a different user with their own company
-    const id = await createNote(alice.accessToken, "Alice's secret");
-
-    const bobList = await callTool(bob.accessToken, "list_notes");
-    expect(bobList.structuredContent!.notes).toEqual([]);
-    expect((await callTool(bob.accessToken, "get_note", { id })).isError).toBe(true);
-    expect((await callTool(bob.accessToken, "delete_note", { id })).isError).toBe(true);
-    expect((await readResource(bob.accessToken, `note://${id}`)).error?.code).toBe(-32602);
-
-    // Alice still has it, untouched.
-    const aliceNote = await callTool(alice.accessToken, "get_note", { id });
-    expect(aliceNote.structuredContent!.title).toBe("Alice's secret");
+describe("sales data is per company", () => {
+  it("a company with no data sees none of another company's sales, in any tool", async () => {
+    await seededUser(); // some other company has data
+    const empty = await connect();
+    const answer = await callTool(empty.accessToken, "answer_business_question", { question: "top_products" });
+    expect(answer.isError).toBe(true);
+    expect(answer.content[0]!.text).toContain("no sales data yet");
+    const compared = await callTool(empty.accessToken, "compare_designs", { comparison: "customer_details" });
+    expect(compared.isError).toBe(true);
+    const schema = await callTool(empty.accessToken, "describe_schema");
+    const counts = (schema.structuredContent as { tables: { rowsInYourCompany: number }[] }).tables.map((t) => t.rowsInYourCompany);
+    expect(counts.every((n) => n === 0)).toBe(true);
   });
 
-  it("two users in the same company still can't see each other's notes", async () => {
-    const admin = await connect();
-    const member = await memberOf(admin.claims["https://stockroom.example/org_id"] as string);
-    const id = await createNote(admin.accessToken, "Admin's own note");
-
-    expect((await callTool(member, "list_notes")).structuredContent!.notes).toEqual([]);
-    expect((await callTool(member, "get_note", { id })).isError).toBe(true);
-
-    // And the other way round.
-    const memberNoteId = await createNote(member, "Member's own note");
-    expect((await callTool(admin.accessToken, "get_note", { id: memberNoteId })).isError).toBe(true);
+  it("a change in one company's data never shows up in another's answers", async () => {
+    const a = await seededUser();
+    const b = await seededUser();
+    const before = await revenue(b.accessToken);
+    // Add a big order to company A only, straight in the database.
+    await withDb(env.DATABASE_URL, (db) =>
+      db.query(`
+        WITH o AS (
+          INSERT INTO orders (org_id, order_ref, customer_id, order_date)
+          SELECT $1, 'SO-ISO', customer_id, '2026-06-15' FROM customers WHERE org_id = $1 ORDER BY customer_id LIMIT 1
+          RETURNING order_id)
+        INSERT INTO order_items (org_id, order_id, product_id, quantity, unit_price)
+        SELECT $1, o.order_id, p.product_id, 1000, 1000 FROM o, products p WHERE p.org_id = $1 ORDER BY p.product_id LIMIT 1`, [a.orgId]),
+    );
+    expect(await revenue(a.accessToken)).toBe(before + 1_000_000);
+    expect(await revenue(b.accessToken)).toBe(before);
   });
 
-  it("stores notes under the company and user from the token", async () => {
-    const user = await connect();
-    const id = await createNote(user.accessToken, "Where am I stored?");
-    const key = `org:${user.claims["https://stockroom.example/org_id"]}:user:${user.claims.sub}:note:${id}`;
-    expect(await env.NOTES.get(key)).not.toBeNull();
-    expect(await env.NOTES.get(`note:${id}`)).toBeNull(); // the old, shared key is not used
+  it("ignores a company ID smuggled into the arguments", async () => {
+    await seededUser();
+    const empty = await connect();
+    // Zod drops keys a tool doesn't declare, and the company only ever comes from the token.
+    const answer = await callTool(empty.accessToken, "answer_business_question", { question: "top_products", org_id: "org_demo", orgId: "org_demo" });
+    expect(answer.isError).toBe(true);
+    expect(answer.content[0]!.text).toContain("no sales data yet");
+  });
+
+  it("a member sees their company's sales (reading sales isn't admin-only)", async () => {
+    const admin = await seededUser();
+    const member = await memberOf(admin.orgId);
+    expect(await revenue(member)).toBe(await revenue(admin.accessToken));
   });
 });
 

@@ -14,11 +14,6 @@ export default defineConfig(({ mode }) => ({
 			enabled: true,
 		},
 		env: {
-			// TEMPORARY: still step 04's notes namespace (learn-mcp-step-04-notes), copied with the
-			// code. Prompt 2 of step 05 replaces the KV notes with Neon and removes this binding.
-			// Don't deploy step 05 while it is here, or the two steps would share notes.
-			// Local dev and tests use a simulated KV, so they never touch this namespace.
-			NOTES: bindings.kv({ id: "4a77b738737d4de98ff0ccb7a74ce959" }),
 			// The sign-in database: users, sessions, companies, memberships and OAuth records,
 			// for Better Auth. Auth data only; business data goes to Neon from step 5.
 			// The learn-mcp-step-05-auth database, created with "npx cf d1 create".

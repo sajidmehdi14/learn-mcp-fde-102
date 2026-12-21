@@ -1,5 +1,7 @@
-import { exports } from "cloudflare:workers";
+import { env, exports } from "cloudflare:workers";
 import { expect } from "vitest";
+import { copyDemoCompany } from "../db/seed.js";
+import { withDb } from "../src/db.js";
 
 // Shared test helpers: a tiny browser, sign-up, and the full OAuth flow an MCP client runs,
 // so tests can call /mcp with a real access token. In tests BETTER_AUTH_URL is
@@ -156,4 +158,24 @@ export function mcpPost(token: string | null, id: number, method: string, params
     },
     body: JSON.stringify({ jsonrpc: "2.0", id, method, params: { ...params, _meta: meta } }),
   });
+}
+
+export type ToolResult = { isError?: boolean; content: { type: string; text: string }[]; structuredContent?: Record<string, unknown> };
+
+// Calls one tool through /mcp with a real access token, as Claude or ChatGPT would.
+export async function callTool(token: string, tool: string, args: Record<string, unknown> = {}, id = 1): Promise<ToolResult> {
+  const response = await mcpPost(token, id, "tools/call", { name: tool, arguments: args }, tool);
+  expect(response.status).toBe(200);
+  const body = (await response.json()) as { id: number; result: ToolResult };
+  // The JSON-RPC id must match, so no answer was swapped with another request's.
+  expect(body.id).toBe(id);
+  return body.result;
+}
+
+// A new user whose company has the demo sales data copied in (db/seed.ts).
+export async function seededUser() {
+  const user = await connect();
+  const orgId = user.claims["https://stockroom.example/org_id"] as string;
+  await withDb(env.DATABASE_URL, (db) => copyDemoCompany(db, orgId));
+  return { ...user, orgId };
 }
