@@ -1,0 +1,4 @@
+# Copy to .dev.vars for local development (npm run dev and the tests). Never commit .dev.vars.
+# Generate a secret with: openssl rand -base64 32
+# BETTER_AUTH_URL is set in cloudflare.config.ts (localhost in dev and tests).
+BETTER_AUTH_SECRET=replace-with-a-random-32-byte-secret

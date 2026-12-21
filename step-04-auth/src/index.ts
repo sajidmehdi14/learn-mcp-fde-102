@@ -1,5 +1,7 @@
 import { createMcpHandler } from "agents/mcp/server";
 import { McpServer } from "@modelcontextprotocol/server";
+import { auth } from "./auth.js";
+import { handlePage } from "./pages.js";
 import { registerPrompts } from "./prompts.js";
 import { registerResources } from "./resources.js";
 import { registerTools } from "./tools.js";
@@ -23,8 +25,18 @@ export default {
   async fetch(request, env, ctx): Promise<Response> {
     const { pathname } = new URL(request.url);
     if (pathname === "/mcp") {
+      // Prompt 5 puts the access-token check in front of this.
       return mcpHandler(request, env, ctx);
     }
+    // Better Auth: sign-in and sign-up, companies, the OAuth endpoints (/api/auth/oauth2/*),
+    // the public signing keys (/api/auth/jwks), and the discovery documents Claude and
+    // ChatGPT read first (/.well-known/oauth-protected-resource and
+    // /.well-known/oauth-authorization-server).
+    if (pathname.startsWith("/api/auth/") || pathname.startsWith("/.well-known/")) {
+      return auth.handler(request);
+    }
+    const page = await handlePage(request, auth);
+    if (page) return page;
     return new Response("Not found. The MCP endpoint is /mcp.", { status: 404 });
   },
 } satisfies ExportedHandler<Env>;
