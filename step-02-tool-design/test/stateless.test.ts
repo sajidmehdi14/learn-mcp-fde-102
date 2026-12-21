@@ -52,16 +52,33 @@ async function callTool(id: number, tool: string, args: Record<string, unknown>)
   return body.result;
 }
 
+// Pulls the JSON block out of a text result, so tests can read IDs and fields.
+function json<T>(result: ToolResult): T {
+  const text = result.content[0]?.text ?? "";
+  return JSON.parse(text.slice(text.indexOf("{"))) as T;
+}
+
+function createdId(result: ToolResult): string {
+  const match = result.content[0]?.text.match(/ID ([0-9a-f-]{36})/);
+  if (!match?.[1]) throw new Error(`No ID in: ${result.content[0]?.text}`);
+  return match[1];
+}
+
 describe("stateless /mcp", () => {
-  it("answers 20 concurrent greet calls, each with its own name", async () => {
-    const names = Array.from({ length: 20 }, (_, i) => `Customer ${i + 1}`);
+  it("answers 20 concurrent create_note calls, each with its own note", async () => {
+    const titles = Array.from({ length: 20 }, (_, i) => `Order ${i + 1}`);
 
     // Fire all 20 at once, so they overlap inside the same Worker.
-    const results = await Promise.all(names.map((name, i) => callTool(i + 1, "greet", { name })));
+    const results = await Promise.all(
+      titles.map((title, i) => callTool(i + 1, "create_note", { title, body: `Notes for ${title}` })),
+    );
 
-    results.forEach((result, i) => {
-      expect(result.structuredContent?.greeting).toBe(`Hello, ${names[i]}! Welcome to Stockroom.`);
-    });
+    // Each response names its own title, and each note reads back with its own body.
+    for (const [i, result] of results.entries()) {
+      expect(result.content[0]?.text).toContain(`"${titles[i]}"`);
+      const note = json<{ body: string }>(await callTool(100 + i, "get_note", { id: createdId(result) }));
+      expect(note.body).toBe(`Notes for ${titles[i]}`);
+    }
   });
 
   it("returns 404 for any path other than /mcp", async () => {
@@ -70,18 +87,41 @@ describe("stateless /mcp", () => {
   });
 });
 
-describe("get_time", () => {
-  it("treats a missing, empty or blank timezone as UTC", async () => {
-    for (const args of [{}, { timezone: "" }, { timezone: "   " }]) {
-      const result = await callTool(1, "get_time", args);
-      expect(result.isError).toBeFalsy();
-      expect(result.structuredContent?.timezone).toBe("UTC");
-    }
+describe("notes", () => {
+  it("creates, lists, reads and deletes a note, and it stays gone", async () => {
+    const created = await callTool(1, "create_note", { title: "  Call Karachi Foods  ", body: "About the late order." });
+    const id = createdId(created);
+
+    const listed = json<{ notes: { id: string; title: string }[] }>(await callTool(2, "list_notes", {}));
+    // The title was trimmed by the schema before it was saved.
+    expect(listed.notes).toContainEqual(expect.objectContaining({ id, title: "Call Karachi Foods" }));
+
+    const note = json<{ body: string }>(await callTool(3, "get_note", { id }));
+    expect(note.body).toBe("About the late order.");
+
+    const deleted = await callTool(4, "delete_note", { id });
+    expect(deleted.isError).toBeFalsy();
+
+    const again = await callTool(5, "get_note", { id });
+    expect(again.isError).toBe(true);
+    expect(again.content[0]?.text).toContain("list_notes");
   });
 
-  it("returns a recoverable error for an unknown timezone", async () => {
-    const result = await callTool(1, "get_time", { timezone: "Mars/Base" });
+  it("refuses to delete a note that does not exist", async () => {
+    const result = await callTool(1, "delete_note", { id: crypto.randomUUID() });
     expect(result.isError).toBe(true);
-    expect(result.content[0]?.text).toContain("not a valid IANA timezone");
+    expect(result.content[0]?.text).toContain("nothing was deleted");
+  });
+
+  it("pages through notes with nextCursor", async () => {
+    for (let i = 0; i < 3; i++) await callTool(i + 1, "create_note", { title: `Page ${i}`, body: "x" });
+    const first = json<{ notes: unknown[]; nextCursor: string | null }>(await callTool(10, "list_notes", { limit: 2 }));
+    expect(first.notes).toHaveLength(2);
+    expect(first.nextCursor).toBeTruthy();
+  });
+
+  it("rejects an empty title before anything is saved", async () => {
+    const result = await callTool(1, "create_note", { title: "   ", body: "x" });
+    expect(result.isError).toBe(true);
   });
 });
