@@ -7,7 +7,9 @@
     "dev": "cf dev",
     "deploy": "cf deploy",
     "typecheck": "cf workers types && tsc",
-    "test": "vitest run"
+    "test": "vitest run",
+    "db:migrate:local": "cf d1 migrations apply 24c59863-dc8d-4e45-8cbe-dc43f6fbbdac --local",
+    "db:migrate:remote": "cf d1 migrations apply 24c59863-dc8d-4e45-8cbe-dc43f6fbbdac"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0",
