@@ -23,6 +23,25 @@ export type AuthDeps = {
 // Namespaced, as the OAuth spec advises for custom claims. Read by the /mcp guard (prompt 5).
 export const ORG_CLAIM = "https://stockroom.example/org_id";
 
+// Refuses a missing, short or placeholder BETTER_AUTH_SECRET. Better Auth only *warns* about
+// a short secret, and only rejects its built-in default when NODE_ENV is "production", which
+// a Worker doesn't set. Without this check a missing secret silently becomes a publicly known
+// default, and anyone could forge session cookies. Failing at startup is safer.
+const PLACEHOLDER_SECRETS = new Set([
+  "replace-with-a-random-32-byte-secret", // .dev.vars.example
+  "better-auth-secret-12345678901234567890", // Better Auth's built-in defaults
+  "better-auth-secret-123456789",
+]);
+
+export function assertStrongSecret(secret: string | undefined): string {
+  if (!secret || secret.length < 32 || PLACEHOLDER_SECRETS.has(secret)) {
+    throw new Error(
+      "BETTER_AUTH_SECRET is missing, shorter than 32 characters or a placeholder. Generate one with `openssl rand -base64 32` and set it in .dev.vars (local) or as a Worker secret (deployed).",
+    );
+  }
+  return secret;
+}
+
 export function buildAuth({ database, secret, baseURL, fetchClientMetadataResource }: AuthDeps) {
   // The MCP endpoint is the "protected resource": tokens are issued for it (their audience),
   // and the server rejects tokens issued for anything else.

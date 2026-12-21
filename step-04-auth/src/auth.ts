@@ -1,5 +1,5 @@
 import { env } from "cloudflare:workers";
-import { buildAuth } from "./auth-config.js";
+import { assertStrongSecret, buildAuth } from "./auth-config.js";
 import { fetchClientMetadataResource } from "./cimd-fetch.js";
 
 // The Worker's Better Auth instance: the shared config (auth-config.ts) with the D1
@@ -8,7 +8,8 @@ import { fetchClientMetadataResource } from "./cimd-fetch.js";
 // "npx cf workers secrets update BETTER_AUTH_SECRET".
 export const auth = buildAuth({
   database: env.DB,
-  secret: env.BETTER_AUTH_SECRET,
+  // Refuses to start with a missing or placeholder secret (see assertStrongSecret).
+  secret: assertStrongSecret(env.BETTER_AUTH_SECRET),
   baseURL: env.BETTER_AUTH_URL,
   fetchClientMetadataResource,
 });

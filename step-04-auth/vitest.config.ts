@@ -17,5 +17,10 @@ export default defineConfig(async () => ({
       },
     }),
   ],
-  test: { setupFiles: ["./test/apply-migrations.ts"] },
+  test: {
+    setupFiles: ["./test/apply-migrations.ts"],
+    // Each sign-in hashes a password (deliberately slow), and the isolation tests run several
+    // sign-ins per test while other files run in parallel, so the 5 s default is too tight.
+    testTimeout: 20_000,
+  },
 }));

@@ -57,22 +57,54 @@ export function decodeJwt(token: string): Record<string, unknown> {
   return JSON.parse(atob(payload));
 }
 
-// Runs what Claude does when the user adds the connector: register (the DCR fallback),
-// authorize with PKCE, sign in, consent, and exchange the code. Returns the access token.
-// With no email, it signs up a brand-new user first.
-export async function connect(email?: string, options: { resource?: string | null } = {}) {
-  const resource = options.resource === undefined ? `${BASE}/mcp` : options.resource;
-  if (!email) email = (await signUp()).email;
-  const browser = new Browser();
+// Registers a client through the DCR fallback and returns its client_id.
+export async function registerClient(browser = new Browser(), redirectUris = [CALLBACK]) {
   const registered = await browser.post("/api/auth/oauth2/register", {
     client_name: "Test client",
-    redirect_uris: [CALLBACK],
+    redirect_uris: redirectUris,
     token_endpoint_auth_method: "none",
     grant_types: ["authorization_code", "refresh_token"],
     response_types: ["code"],
   });
   expect(registered.status).toBe(201);
-  const clientId = ((await registered.json()) as { client_id: string }).client_id;
+  return ((await registered.json()) as { client_id: string }).client_id;
+}
+
+// Exchanges an authorization code (or a refresh token) at the token endpoint.
+export function tokenRequest(fields: Record<string, string>) {
+  return worker.fetch(`${BASE}/api/auth/oauth2/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams(fields),
+  });
+}
+
+// Runs what Claude does when the user adds the connector: register (the DCR fallback),
+// authorize with PKCE, sign in, consent, and exchange the code. Returns the access token.
+// With no email, it signs up a brand-new user first.
+export async function connect(email?: string, options: { resource?: string | null } = {}) {
+  const resource = options.resource === undefined ? `${BASE}/mcp` : options.resource;
+  const { clientId, verifier, callback, consentPage, email: who } = await authorizeCode(email, { resource });
+  const token = await tokenRequest({
+    grant_type: "authorization_code",
+    code: callback.searchParams.get("code")!,
+    redirect_uri: CALLBACK,
+    client_id: clientId,
+    code_verifier: verifier,
+    ...(resource ? { resource } : {}),
+  });
+  expect(token.status).toBe(200);
+  const tokens = (await token.json()) as { access_token: string; refresh_token?: string; id_token?: string };
+  return { email: who, clientId, tokens, accessToken: tokens.access_token, claims: tokens.access_token.split(".").length === 3 ? decodeJwt(tokens.access_token) : {}, callback, consentPage };
+}
+
+// Everything connect() does up to (not including) the token exchange: the callback URL
+// carries the authorization code. Tests use it to try bad exchanges.
+export async function authorizeCode(email?: string, options: { resource?: string | null } = {}) {
+  const resource = options.resource === undefined ? `${BASE}/mcp` : options.resource;
+  if (!email) email = (await signUp()).email;
+  const browser = new Browser();
+  const clientId = await registerClient(browser);
 
   const { verifier, challenge } = await pkce();
   const authorize = new URLSearchParams({
@@ -97,22 +129,7 @@ export async function connect(email?: string, options: { resource?: string | nul
 
   const consent = await browser.post("/api/auth/oauth2/consent", { accept: true, oauth_query: toConsent.search.slice(1) });
   const callback = new URL(((await consent.json()) as { url: string }).url);
-
-  const token = await browser.fetch("/api/auth/oauth2/token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "authorization_code",
-      code: callback.searchParams.get("code")!,
-      redirect_uri: CALLBACK,
-      client_id: clientId,
-      code_verifier: verifier,
-      ...(resource ? { resource } : {}),
-    }),
-  });
-  expect(token.status).toBe(200);
-  const tokens = (await token.json()) as { access_token: string; refresh_token?: string };
-  return { email, tokens, accessToken: tokens.access_token, claims: tokens.access_token.split(".").length === 3 ? decodeJwt(tokens.access_token) : {}, callback, consentPage };
+  return { email, browser, clientId, verifier, callback, consentPage };
 }
 
 // Every request carries the protocol version and client details itself (2026-07-28 spec).
