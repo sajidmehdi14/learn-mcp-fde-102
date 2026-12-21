@@ -1,8 +1,32 @@
 # Step 03 notes
 
-**Live MCP URL:** _(added after the deploy in prompt 6)_
+**Live MCP URL:** https://learn-mcp-step-03.sajidmehdi14.workers.dev/mcp
 
 The step 02 notes server, now offering the same notes three ways: as **tools** the model calls, as **resources** (`note://{id}`) the app or user attaches, and through one **prompt** (`summarize_notes`) the user picks.
+
+## Resources and notifications
+
+- **Template:** `note://{id}`. `resources/list` returns each note as `{ uri, name: title, mimeType: "text/markdown" }`, and `resources/read` returns the note as Markdown (the title as a heading, the date, then the text).
+- **Not found:** a missing note, or an address that isn't a UUID, is a JSON-RPC error `-32602`, as the spec requires, never empty contents.
+- **Cache hint:** `cacheScope: "private"` and `ttlMs: 0`, because notes become one user's data in step 4 and can be deleted at any time.
+- **Notifications:** `create_note` sends `notifications/resources/list_changed`, and `delete_note` sends that plus `notifications/resources/updated` for the note's URI. They go only to clients holding a `subscriptions/listen` stream open on the same Worker instance, because `createMcpHandler` keeps listeners in an in-memory event bus. A listener on another instance, or in another data centre, hears nothing. That's acceptable here because the notification is only a hint to list again, and KV holds the truth. Reliable delivery needs shared state: Durable Objects (step 11) and Events (step 15).
+- **What was tested where:** delivery worked with `cf dev` and on the live server (a listen stream in one request received `list_changed` when another request created a note). The automated tests only check that the listen stream opens and is acknowledged, because the Vitest runtime refuses to let one request write into another request's stream.
+
+**Live health check after deploy (2026-12-21):** `tools/list` returned the four tools, `resources/templates/list` returned `note://{id}` and `prompts/list` returned `summarize_notes`. Two test notes were created, listed as resources and read as Markdown; a missing note returned `-32602`; the prompt focused on a tag; the listen stream received `list_changed`. Both test notes were then deleted, leaving the store empty.
+
+## Client checks
+
+| Check | Claude (claude.ai) | ChatGPT |
+| --- | --- | --- |
+| Connects to the step 03 server and calls its tools | ✅ "Used Stockroom notes (step 03)": `create_note` saved the Karachi Foods note, and it appeared in the step 03 KV store (`claude.png`) | ✅ "Stockroom notes (step 03)": `create_note` saved a second note, which also appeared in the store (`chatgpt.png`) |
+| Shows notes as resources to attach | _not yet recorded_ | _not yet recorded_ |
+| Shows the `summarize_notes` prompt | _not yet recorded_ | _not yet recorded_ |
+| MCP Inspector (v2.18.0): prompt | ✅ Prompts tab: "Summarize my notes" with tag `Karachi Foods` built the expected user message (`inspector-prompt.png`) | |
+| MCP Inspector (v2.18.0): resources | _not yet recorded_ | |
+
+The Inspector connected over Streamable HTTP using the older 2025-11-25 protocol revision, and the server still answered, because `createMcpHandler` serves 2025-era requests statelessly by default.
+
+Claude also mentioned "a note with this same title earlier today". That was the step 02 note, which lives in step 02's own KV store, so step 03 started empty, as intended.
 
 ## The prompt: `summarize_notes`
 
