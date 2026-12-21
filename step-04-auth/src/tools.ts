@@ -1,4 +1,5 @@
 import type { McpServer, ServerNotifier } from "@modelcontextprotocol/server";
+import type { Caller } from "./caller.js";
 import { z } from "zod";
 import { deleteNote, getNote, listNotes, noteUri, saveNote } from "./notes.js";
 
@@ -90,7 +91,9 @@ async function guarded<T>(action: string, work: () => Promise<T>) {
 
 // Registers every tool on a fresh server. Called once per request by the factory in index.ts.
 // `notify` publishes change events to clients holding a subscriptions/listen stream open.
-export function registerTools(server: McpServer, notify: ServerNotifier): void {
+// `caller` is the verified user, company and current role (src/caller.ts). Prompt 6 scopes
+// every note to it.
+export function registerTools(server: McpServer, notify: ServerNotifier, caller: Caller): void {
   server.registerTool(
     "list_notes",
     {

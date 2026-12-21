@@ -1,5 +1,6 @@
 import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import { BASE, connect } from "./helpers.js";
 
 // The generated types mark the default export as optional, so check once that it exists.
 function defaultExport() {
@@ -8,6 +9,9 @@ function defaultExport() {
   return handler;
 }
 const worker = defaultExport();
+
+// Every /mcp call needs an access token now (prompt 5). One signed-up user for this file.
+const TOKEN = (await connect()).accessToken;
 
 // Every request carries the protocol version and client details itself (2026-07-28 spec).
 const meta = {
@@ -21,10 +25,11 @@ type RpcReply = { id: number; result?: Record<string, unknown>; error?: { code: 
 // Sends one JSON-RPC request to /mcp. `name` fills the Mcp-Name header that the server
 // checks against the body (the tool name, or the resource URI for resources/read).
 function post(id: number, method: string, params: Record<string, unknown>, name?: string): Promise<Response> {
-  return worker.fetch("http://localhost/mcp", {
+  return worker.fetch(`${BASE}/mcp`, {
     method: "POST",
     headers: {
-      Host: "localhost",
+      Host: "localhost:5173",
+      Authorization: `Bearer ${TOKEN}`,
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
       "MCP-Protocol-Version": "2026-07-28",

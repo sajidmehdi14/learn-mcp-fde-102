@@ -1,6 +1,7 @@
 import { type McpServer, ResourceNotFoundError, ResourceTemplate } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { getNote, listNotes, NOTE_URI_TEMPLATE, noteUri } from "./notes.js";
+import type { Caller } from "./caller.js";
 
 // The resources: the app (host) decides when to read them, often because the user attached
 // one to the chat. Unlike a tool, a resource is read, never called, and has no side effects.
@@ -12,7 +13,9 @@ const LIST_LIMIT = 100;
 // A note ID is a UUID. Anything else can't be a note, so it is "not found" before KV is asked.
 const NoteId = z.uuid();
 
-export function registerResources(server: McpServer): void {
+// `caller` is the verified user, company and current role (src/caller.ts). Prompt 6 scopes
+// every note to it.
+export function registerResources(server: McpServer, caller: Caller): void {
   server.registerResource(
     "note",
     new ResourceTemplate(NOTE_URI_TEMPLATE, {

@@ -1,5 +1,6 @@
 import { env, exports } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { BASE, connect } from "./helpers.js";
 
 // The generated types (cf workers types) mark the default export as optional,
 // so check once that it exists rather than assume it in every test.
@@ -9,6 +10,9 @@ function defaultExport() {
   return handler;
 }
 const worker = defaultExport();
+
+// Every /mcp call needs an access token now (prompt 5). One signed-up user for this file.
+const TOKEN = (await connect()).accessToken;
 
 // Every request carries the protocol version and client details itself (2026-07-28 spec),
 // because there is no handshake and no session.
@@ -25,12 +29,13 @@ type ToolResult = {
 };
 
 async function callTool(id: number, tool: string, args: Record<string, unknown>): Promise<ToolResult> {
-  const response = await worker.fetch("http://localhost/mcp", {
+  const response = await worker.fetch(`${BASE}/mcp`, {
     method: "POST",
     headers: {
       // A real HTTP request always has a Host header, and the handler refuses requests
       // without one (it guards against DNS rebinding). An in-runtime fetch doesn't add it.
-      Host: "localhost",
+      Host: "localhost:5173",
+      Authorization: `Bearer ${TOKEN}`,
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
       "MCP-Protocol-Version": "2026-07-28",
@@ -87,10 +92,11 @@ describe("stateless /mcp", () => {
 
 describe("notes", () => {
   it("lists every tool with an output schema and the right annotations", async () => {
-    const response = await worker.fetch("http://localhost/mcp", {
+    const response = await worker.fetch(`${BASE}/mcp`, {
       method: "POST",
       headers: {
-        Host: "localhost",
+        Host: "localhost:5173",
+        Authorization: `Bearer ${TOKEN}`,
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
         "MCP-Protocol-Version": "2026-07-28",

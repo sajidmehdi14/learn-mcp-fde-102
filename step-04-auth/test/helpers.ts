@@ -1,0 +1,142 @@
+import { exports } from "cloudflare:workers";
+import { expect } from "vitest";
+
+// Shared test helpers: a tiny browser, sign-up, and the full OAuth flow an MCP client runs,
+// so tests can call /mcp with a real access token. In tests BETTER_AUTH_URL is
+// http://localhost:5173 (cloudflare.config.ts, "test" mode).
+
+function defaultExport() {
+  const handler = exports.default;
+  if (!handler) throw new Error("src/index.ts has no default export");
+  return handler;
+}
+export const worker = defaultExport();
+export const BASE = "http://localhost:5173";
+export const CALLBACK = "https://claude.ai/api/mcp/auth_callback";
+export const PASSWORD = "test-password-123";
+
+// Keeps cookies and never follows redirects, so tests can check where they point.
+export class Browser {
+  private cookies = new Map<string, string>();
+  async fetch(path: string, init: RequestInit = {}): Promise<Response> {
+    const headers = new Headers(init.headers);
+    headers.set("Origin", BASE);
+    if (this.cookies.size) headers.set("Cookie", [...this.cookies].map(([k, v]) => `${k}=${v}`).join("; "));
+    const response = await worker.fetch(new Request(BASE + path, { ...init, headers, redirect: "manual" }));
+    for (const cookie of response.headers.getSetCookie()) {
+      const [pair] = cookie.split(";");
+      const at = pair!.indexOf("=");
+      this.cookies.set(pair!.slice(0, at), pair!.slice(at + 1));
+    }
+    return response;
+  }
+  post(path: string, body: Record<string, unknown>) {
+    return this.fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  }
+}
+
+let counter = 0;
+export async function signUp(browser = new Browser()) {
+  const email = `user${++counter}-${crypto.randomUUID().slice(0, 8)}@example.com`;
+  const response = await browser.post("/api/auth/sign-up/email", { name: `User ${counter}`, email, password: PASSWORD });
+  expect(response.status).toBe(200);
+  const { user } = (await response.json()) as { user: { id: string } };
+  const companies = (await (await browser.fetch("/api/auth/organization/list")).json()) as { id: string }[];
+  return { browser, email, userId: user.id, orgId: companies[0]!.id };
+}
+
+export async function pkce() {
+  const verifier = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(48)))).replace(/[+/=]/g, "x");
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
+  const challenge = btoa(String.fromCharCode(...digest)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return { verifier, challenge };
+}
+
+export function decodeJwt(token: string): Record<string, unknown> {
+  const payload = token.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/");
+  return JSON.parse(atob(payload));
+}
+
+// Runs what Claude does when the user adds the connector: register (the DCR fallback),
+// authorize with PKCE, sign in, consent, and exchange the code. Returns the access token.
+// With no email, it signs up a brand-new user first.
+export async function connect(email?: string, options: { resource?: string | null } = {}) {
+  const resource = options.resource === undefined ? `${BASE}/mcp` : options.resource;
+  if (!email) email = (await signUp()).email;
+  const browser = new Browser();
+  const registered = await browser.post("/api/auth/oauth2/register", {
+    client_name: "Test client",
+    redirect_uris: [CALLBACK],
+    token_endpoint_auth_method: "none",
+    grant_types: ["authorization_code", "refresh_token"],
+    response_types: ["code"],
+  });
+  expect(registered.status).toBe(201);
+  const clientId = ((await registered.json()) as { client_id: string }).client_id;
+
+  const { verifier, challenge } = await pkce();
+  const authorize = new URLSearchParams({
+    response_type: "code",
+    client_id: clientId,
+    redirect_uri: CALLBACK,
+    scope: "openid profile email offline_access",
+    state: "abc",
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    ...(resource ? { resource } : {}),
+  });
+  const toLogin = await browser.fetch(`/api/auth/oauth2/authorize?${authorize}`);
+  expect(toLogin.status).toBe(302);
+  const login = new URL(toLogin.headers.get("Location")!, BASE);
+  expect(login.pathname).toBe("/sign-in");
+
+  const signIn = await browser.post("/api/auth/sign-in/email", { email, password: PASSWORD, oauth_query: login.search.slice(1) });
+  const toConsent = new URL(((await signIn.json()) as { url: string }).url, BASE);
+  expect(toConsent.pathname).toBe("/consent");
+  const consentPage = await browser.fetch(`/consent${toConsent.search}`);
+
+  const consent = await browser.post("/api/auth/oauth2/consent", { accept: true, oauth_query: toConsent.search.slice(1) });
+  const callback = new URL(((await consent.json()) as { url: string }).url);
+
+  const token = await browser.fetch("/api/auth/oauth2/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "authorization_code",
+      code: callback.searchParams.get("code")!,
+      redirect_uri: CALLBACK,
+      client_id: clientId,
+      code_verifier: verifier,
+      ...(resource ? { resource } : {}),
+    }),
+  });
+  expect(token.status).toBe(200);
+  const tokens = (await token.json()) as { access_token: string; refresh_token?: string };
+  return { email, tokens, accessToken: tokens.access_token, claims: tokens.access_token.split(".").length === 3 ? decodeJwt(tokens.access_token) : {}, callback, consentPage };
+}
+
+// Every request carries the protocol version and client details itself (2026-07-28 spec).
+export const meta = {
+  "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+  "io.modelcontextprotocol/clientInfo": { name: "vitest", version: "1.0.0" },
+  "io.modelcontextprotocol/clientCapabilities": {},
+};
+
+// One JSON-RPC request to /mcp, with or without a token.
+export function mcpPost(token: string | null, id: number, method: string, params: Record<string, unknown> = {}, name?: string) {
+  return worker.fetch(`${BASE}/mcp`, {
+    method: "POST",
+    headers: {
+      // A real HTTP request always has a Host header, and the handler refuses requests
+      // without one (it guards against DNS rebinding). An in-runtime fetch doesn't add it.
+      Host: "localhost:5173",
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": method,
+      ...(name ? { "Mcp-Name": name } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id, method, params: { ...params, _meta: meta } }),
+  });
+}
