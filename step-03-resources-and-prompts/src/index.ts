@@ -1,5 +1,6 @@
 import { createMcpHandler } from "agents/mcp/server";
 import { McpServer } from "@modelcontextprotocol/server";
+import { registerResources } from "./resources.js";
 import { registerTools } from "./tools.js";
 
 // The handler holds no request data, so it is safe to build once when the Worker starts.
@@ -8,7 +9,11 @@ import { registerTools } from "./tools.js";
 // belongs in a store such as KV or Neon, never in module scope.
 const mcpHandler = createMcpHandler(() => {
   const server = new McpServer({ name: "learn-mcp-step-03", version: "0.1.0" });
-  registerTools(server);
+  // The tools get the handler's notifier, so create_note and delete_note can announce changes
+  // to clients holding a subscriptions/listen stream open on this handler. (The factory only
+  // runs per request, after mcpHandler exists, so referring to it here is safe.)
+  registerTools(server, mcpHandler.notify);
+  registerResources(server);
   return server;
 });
 

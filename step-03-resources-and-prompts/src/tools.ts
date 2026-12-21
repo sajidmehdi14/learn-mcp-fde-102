@@ -1,19 +1,9 @@
-import type { McpServer } from "@modelcontextprotocol/server";
-import { env } from "cloudflare:workers";
+import type { McpServer, ServerNotifier } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { deleteNote, getNote, listNotes, noteUri, saveNote } from "./notes.js";
 
-// Notes live in Workers KV (the NOTES binding), never in the Worker's memory.
-// Online, Cloudflare runs many copies of this Worker in many places and may start or stop
-// any of them at any time, so a note kept in a variable would be visible to only one copy
-// and would vanish when that copy stops. KV is shared by every copy and outlasts them all.
-
-// Each note is stored under "note:<id>". The value is the whole note as JSON, and the
-// key's metadata holds the small summary (title, createdAt), so list_notes can show
-// every note without reading each value.
-const KEY_PREFIX = "note:";
-
-type Note = { id: string; title: string; body: string; createdAt: string };
-type NoteSummary = Pick<Note, "id" | "title" | "createdAt">;
+// The tools: the model decides when to call them. The notes themselves are stored by
+// notes.ts, which the resources in resources.ts use too.
 
 // One Zod schema per input: it gives the TypeScript type, the runtime check and the
 // JSON Schema the model reads.
@@ -99,7 +89,8 @@ async function guarded<T>(action: string, work: () => Promise<T>) {
 }
 
 // Registers every tool on a fresh server. Called once per request by the factory in index.ts.
-export function registerTools(server: McpServer): void {
+// `notify` publishes change events to clients holding a subscriptions/listen stream open.
+export function registerTools(server: McpServer, notify: ServerNotifier): void {
   server.registerTool(
     "list_notes",
     {
@@ -115,16 +106,15 @@ export function registerTools(server: McpServer): void {
     },
     async ({ limit, cursor }) =>
       guarded("list the notes", async () => {
-        let page: KVNamespaceListResult<NoteSummary, string>;
+        let page: Awaited<ReturnType<typeof listNotes>>;
         try {
-          page = await env.NOTES.list<NoteSummary>({ prefix: KEY_PREFIX, limit, cursor });
+          page = await listNotes({ limit, cursor });
         } catch (error) {
           // KV can reject a cursor it didn't issue. Only blame the cursor if one was sent.
           if (cursor) return toolError("That cursor isn't valid. Call list_notes again without a cursor to start from the first page.");
           throw error;
         }
-        const notes = page.keys.flatMap((key) => (key.metadata ? [key.metadata] : []));
-        const nextCursor = page.list_complete ? null : page.cursor;
+        const { notes, nextCursor } = page;
         const output = { notes, nextCursor };
         const lines = notes.map((n) => `- ${n.title} (ID ${n.id}, created ${n.createdAt})`);
         // An empty page after a cursor means "no more", not "no notes at all".
@@ -152,7 +142,7 @@ export function registerTools(server: McpServer): void {
     },
     async ({ id }) =>
       guarded("read the note", async () => {
-        const note = await env.NOTES.get<Note>(KEY_PREFIX + id, "json");
+        const note = await getNote(id);
         if (!note) return toolError(`No note has the ID ${id}. ${NOT_FOUND_HINT}`);
         return {
           content: [{ type: "text", text: `${note.title} (created ${note.createdAt})\n\n${note.body}` }],
@@ -177,12 +167,12 @@ export function registerTools(server: McpServer): void {
     },
     async ({ title, body }) =>
       guarded("save the note", async () => {
-        const note: Note = { id: crypto.randomUUID(), title, body, createdAt: new Date().toISOString() };
-        const metadata: NoteSummary = { id: note.id, title: note.title, createdAt: note.createdAt };
-        await env.NOTES.put(KEY_PREFIX + note.id, JSON.stringify(note), { metadata });
+        const note = await saveNote(title, body);
+        // The list of note:// resources just changed, so tell any listening client.
+        notify.resourcesChanged();
         return {
           content: [{ type: "text", text: `Created note "${note.title}" with ID ${note.id}.` }],
-          structuredContent: metadata,
+          structuredContent: note,
         };
       }),
   );
@@ -203,13 +193,12 @@ export function registerTools(server: McpServer): void {
     },
     async ({ id }) =>
       guarded("delete the note", async () => {
-        const key = KEY_PREFIX + id;
-        // KV's delete succeeds even for a missing key, so check first to tell the model
-        // whether anything was actually deleted.
-        if ((await env.NOTES.get(key)) === null) {
+        if (!(await deleteNote(id))) {
           return toolError(`No note has the ID ${id}, so nothing was deleted. ${NOT_FOUND_HINT}`);
         }
-        await env.NOTES.delete(key);
+        // The list changed, and so did this one resource (it's gone), so tell both kinds of listener.
+        notify.resourcesChanged();
+        notify.resourceUpdated(noteUri(id));
         return {
           content: [{ type: "text", text: `Deleted note ${id}.` }],
           structuredContent: { id, deleted: true as const },
