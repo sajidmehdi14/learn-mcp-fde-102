@@ -9,6 +9,11 @@ import pg from "pg";
 // be used by another. Without Hyperdrive, each Client is a new connection, so DATABASE_URL is
 // Neon's *pooled* connection string, and Neon's pooler absorbs the many short connections.
 
+// pg turns a Postgres DATE into a JavaScript Date at *local* midnight, which shifts the day
+// in any time zone ahead of or behind UTC. A date has no time zone, so keep it as the
+// 'YYYY-MM-DD' text Postgres sends. (1082 is the type ID of DATE.)
+pg.types.setTypeParser(1082, (value: string) => value);
+
 export type Db = pg.Client;
 
 export type DbOptions = {
