@@ -1,7 +1,7 @@
 # Step 05 notes
 
 
-**Live MCP URL:** https://learn-mcp-step-05.sajidmehdi14.workers.dev/mcp (deployed in prompt 7)
+**Live MCP URL:** https://learn-mcp-step-05.sajidmehdi14.workers.dev/mcp
 
 The step 04 server, now with a business database: Neon Postgres (branch `step-05`), reached from the Worker with node-postgres (`pg`). Sign-in data stays in D1. The sales data starts as a messy spreadsheet and is normalized to third normal form by numbered migrations in `db/migrations/`.
 
@@ -128,6 +128,23 @@ How the model is kept away from SQL:
 - **The company is always `$1`**, taken from the verified token. An `org_id` slipped into the arguments is dropped by Zod and never reaches a query (a test checks this).
 - **Read-only twice over:** the annotations tell the client, and every query runs in `BEGIN READ ONLY`, so Postgres refuses a write even if a query had a bug.
 - **Errors are recoverable:** a database failure returns a short message to try again (the details go to the logs as `sales_db_error`); a company with no data is told to have its data seeded; a year without orders says so.
+
+## Deploy and client checks (prompt 7)
+
+- **Databases:** the sign-in migration applied to D1 `learn-mcp-step-05-auth`; all four Neon migrations applied cleanly to the fresh `step-05` branch.
+- **Deploy:** version `1ae42f61-ddac-4e66-8ec9-39b10972cec2`, with `BETTER_AUTH_SECRET` (new for this step) and `DATABASE_URL` (the `step-05` pooled string) uploaded from a secrets file I created myself and then deleted.
+- **Seed:** after signing up from Claude, my company got the demo data on `step-05` (6 categories, 15 products, 13 customers, 366 orders, 732 order lines, 726 spreadsheet rows).
+
+| Check | Claude (claude.ai) | ChatGPT |
+| --- | --- | --- |
+| Signs in through our page (CIMD) | ✅ new account | ✅ same account, signed in |
+| Explains the schema (`describe_schema`) | ✅ five tables plus the spreadsheet, with the right row counts and links (`claude.png`) | |
+| Why Karachi Foods had two cities (`compare_designs`) | | ✅ spreadsheet: Hyderabad and Karachi across 30 rows; normalized: one customer, Hyderabad (`chatgpt.png`) |
+
+Two things went wrong along the way:
+
+- **`invalid_signature` on the sign-in page.** Better Auth signs the sign-in link with an expiry of 10 minutes, and checks the signature and the expiry together, so a link left open too long reports `invalid_signature`. Clicking Connect again gave a fresh link.
+- **ChatGPT said the server's actions weren't exposed** although it had signed in (its consent was in D1). It had kept an empty action list from before sign-in; refreshing the app loaded the four tools.
 
 ## Tests
 
